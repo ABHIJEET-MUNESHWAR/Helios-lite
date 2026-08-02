@@ -201,7 +201,7 @@ class AnswerResult:
             evidence=tuple(SearchHit.from_chunk(chunk, 0.0) for chunk in result.evidence),
             duration_seconds=round(duration, 6),
             tokens=trace.usage.total_tokens,
-            tool_calls=trace.tool_calls,
+            tool_calls=len(trace.tool_calls),
             model=trace.model,
             correlation_id=correlation_id,
         )

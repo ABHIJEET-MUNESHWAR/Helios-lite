@@ -46,12 +46,20 @@
           "});",
           "",
           "if (pm.request.url.getPath() === '/graphql') {",
+          "  // A request may opt out by setting `expectGraphQLErrors` in its own",
+          "  // pre-request script; the flag is consumed here so it cannot leak",
+          "  // into the next request in the run.",
+          "  const optedOut = String(pm.variables.get('expectGraphQLErrors')) === 'true';",
+          "  pm.variables.set('expectGraphQLErrors', false);",
+          "",
           "  // GraphQL returns 200 for application-level errors, so a status",
           "  // assertion alone would pass on a completely failed query.",
-          "  pm.test('no GraphQL errors', function () {",
-          "    const body = pm.response.json();",
-          "    pm.expect(body.errors, JSON.stringify(body.errors)).to.be.undefined;",
-          "  });",
+          "  if (!optedOut) {",
+          "    pm.test('no GraphQL errors', function () {",
+          "      const body = pm.response.json();",
+          "      pm.expect(body.errors, JSON.stringify(body.errors)).to.be.undefined;",
+          "    });",
+          "  }",
           "}"
         ]
       }
@@ -459,13 +467,21 @@
           "response": [],
           "event": [
             {
-              "listen": "test",
+              "listen": "prerequest",
               "script": {
                 "type": "text/javascript",
                 "exec": [
                   "// This request expects errors, so it opts out of the",
-                  "// collection-level 'no GraphQL errors' assertion by asserting",
-                  "// the opposite here first.",
+                  "// collection-level 'no GraphQL errors' assertion.",
+                  "pm.variables.set('expectGraphQLErrors', true);"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
                   "pm.test('returns a validation error', function () {",
                   "  const body = pm.response.json();",
                   "  pm.expect(body.errors).to.not.be.undefined;",
