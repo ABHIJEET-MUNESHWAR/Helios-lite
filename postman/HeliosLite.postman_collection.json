@@ -1,0 +1,531 @@
+{
+  "info": {
+    "_postman_id": "b4f1c2d6-8a9e-4c31-9f07-2c5d1e8a7b30",
+    "name": "HeliosLite",
+    "description": "Agentic codebase knowledge harness.\n\nThe API is GraphQL at `/graphql`; the only REST endpoints are the three that must be readable by infrastructure which does not speak GraphQL (`/livez`, `/readyz`, `/metrics`).\n\n**Run order matters.** `Reindex` populates the index, and every retrieval request depends on it — `/readyz` returns 503 against an empty index by design. The collection runner executes the folders top to bottom in the order given here.\n\nEvery request carries assertions, so `newman run postman/HeliosLite.postman_collection.json` doubles as a smoke test in CI.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:8000",
+      "type": "string"
+    },
+    {
+      "key": "chunkId",
+      "value": "",
+      "type": "string",
+      "description": "Captured from the Search request so Explain Ranking does not need a hand-copied id."
+    }
+  ],
+  "auth": null,
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// A correlation id per request, echoed back in the response header and",
+          "// stamped on every log line and span the request produces. Without it,",
+          "// debugging a failed run means guessing which log lines belong together.",
+          "pm.request.headers.upsert({",
+          "  key: 'x-correlation-id',",
+          "  value: 'postman-' + Date.now() + '-' + Math.floor(Math.random() * 1e6)",
+          "});"
+        ]
+      }
+    },
+    {
+      "listen": "test",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Applied to every request in the collection.",
+          "pm.test('responds within 10s', function () {",
+          "  pm.expect(pm.response.responseTime).to.be.below(10000);",
+          "});",
+          "",
+          "if (pm.request.url.getPath() === '/graphql') {",
+          "  // GraphQL returns 200 for application-level errors, so a status",
+          "  // assertion alone would pass on a completely failed query.",
+          "  pm.test('no GraphQL errors', function () {",
+          "    const body = pm.response.json();",
+          "    pm.expect(body.errors, JSON.stringify(body.errors)).to.be.undefined;",
+          "  });",
+          "}"
+        ]
+      }
+    }
+  ],
+  "item": [
+    {
+      "name": "01 · Health",
+      "description": "Probe endpoints. Deliberately REST: a Kubernetes probe and a Prometheus scraper cannot post a GraphQL document.",
+      "item": [
+        {
+          "name": "Liveness",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/livez", "host": ["{{baseUrl}}"], "path": ["livez"] },
+            "description": "Answers 'is the process running'. Never checks the index — a liveness probe that fails while an index warms turns a slow start into a crash loop."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200', () => pm.response.to.have.status(200));",
+                  "pm.test('reports alive', function () {",
+                  "  pm.expect(pm.response.json().status).to.eql('alive');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Readiness",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/readyz", "host": ["{{baseUrl}}"], "path": ["readyz"] },
+            "description": "503 until the index holds at least one chunk. Serving traffic against an empty index would produce a stream of refusals that look like a quality regression rather than a startup state."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 or 503', function () {",
+                  "  pm.expect(pm.response.code).to.be.oneOf([200, 503]);",
+                  "});",
+                  "if (pm.response.code === 503) {",
+                  "  console.log('Index is empty — run \"02 · Index / Reindex\" first.');",
+                  "}"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Metrics",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/metrics", "host": ["{{baseUrl}}"], "path": ["metrics"] },
+            "description": "Prometheus exposition format."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200', () => pm.response.to.have.status(200));",
+                  "pm.test('exposes the query counter', function () {",
+                  "  pm.expect(pm.response.text()).to.include('helioslite_queries_total');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Health (GraphQL)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "graphql",
+              "graphql": {
+                "query": "query Health {\n  health {\n    healthy\n    ready\n    indexedChunks\n    indexedDocuments\n    model\n  }\n}",
+                "variables": "{}"
+              }
+            },
+            "description": "The richer view: index size and active model, which the probe endpoints deliberately omit to keep them cheap."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('healthy', function () {",
+                  "  pm.expect(pm.response.json().data.health.healthy).to.be.true;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "02 · Index",
+      "item": [
+        {
+          "name": "Reindex",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "graphql",
+              "graphql": {
+                "query": "mutation Reindex {\n  reindex {\n    repository\n    revision\n    filesIndexed\n    chunksIndexed\n    durationSeconds\n  }\n}",
+                "variables": "{}"
+              }
+            },
+            "description": "Rebuilds the lexical and vector indexes over the bundled demo repository. Idempotent — running it twice yields the same counts."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const out = pm.response.json().data.reindex;",
+                  "pm.test('indexed the demo corpus', function () {",
+                  "  pm.expect(out.filesIndexed).to.eql(5);",
+                  "  pm.expect(out.chunksIndexed).to.eql(16);",
+                  "});",
+                  "pm.test('reports a duration', function () {",
+                  "  pm.expect(out.durationSeconds).to.be.a('number').and.to.be.at.least(0);",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "03 · Retrieval",
+      "description": "Retrieval only — no model call, therefore no cost. Useful for tuning the funnel independently of answer quality.",
+      "item": [
+        {
+          "name": "Search",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "graphql",
+              "graphql": {
+                "query": "query Search($query: String!, $k: Int) {\n  search(query: $query, k: $k) {\n    query\n    totalCandidates\n    durationSeconds\n    stages {\n      name\n      value\n    }\n    hits {\n      chunkId\n      locator\n      score\n      language\n      symbol\n      snippet\n    }\n  }\n}",
+                "variables": "{\n  \"query\": \"token ttl\",\n  \"k\": 2\n}"
+              }
+            }
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const search = pm.response.json().data.search;",
+                  "pm.test('honours k', function () {",
+                  "  pm.expect(search.hits).to.have.lengthOf(2);",
+                  "});",
+                  "pm.test('top hit is the token TTL constant', function () {",
+                  "  // The known-good answer for this corpus. If this moves, the",
+                  "  // ranking changed, which is exactly what needs reviewing.",
+                  "  pm.expect(search.hits[0].locator).to.eql('src/auth.py:23-47');",
+                  "});",
+                  "pm.test('hits are ordered by descending score', function () {",
+                  "  pm.expect(search.hits[0].score).to.be.at.least(search.hits[1].score);",
+                  "});",
+                  "pm.test('reports funnel stages', function () {",
+                  "  pm.expect(search.stages).to.not.be.empty;",
+                  "});",
+                  "",
+                  "// Hand the id to the Explain Ranking request.",
+                  "pm.collectionVariables.set('chunkId', search.hits[0].chunkId);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Explain Ranking",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "graphql",
+              "graphql": {
+                "query": "query Explain($query: String!, $chunkId: String!) {\n  explainRanking(query: $query, chunkId: $chunkId) {\n    chunk\n    bm25Terms {\n      name\n      value\n    }\n    rerankFeatures {\n      name\n      value\n    }\n  }\n}",
+                "variables": "{\n  \"query\": \"token ttl\",\n  \"chunkId\": \"{{chunkId}}\"\n}"
+              }
+            },
+            "description": "Per-term BM25 contributions and rerank features. A ranking nobody can explain is a ranking nobody can fix."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const explanation = pm.response.json().data.explainRanking;",
+                  "pm.test('attributes the score to specific terms', function () {",
+                  "  pm.expect(explanation.bm25Terms).to.not.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Search — no matches",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "graphql",
+              "graphql": {
+                "query": "query Search($query: String!) {\n  search(query: $query) {\n    totalCandidates\n    hits {\n      locator\n      score\n    }\n  }\n}",
+                "variables": "{\n  \"query\": \"kubernetes horizontal pod autoscaler\"\n}"
+              }
+            },
+            "description": "An off-topic query. Dense retrieval always returns *something*, so low scores here — not an empty list — are the correct behaviour; the grounding check downstream is what turns weak evidence into a refusal."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('degrades to low scores rather than erroring', function () {",
+                  "  pm.expect(pm.response.json().data.search).to.not.be.null;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "04 · Ask",
+      "description": "The agent loop. Each request costs model tokens when a real provider is configured.",
+      "item": [
+        {
+          "name": "Ask — grounded answer",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "graphql",
+              "graphql": {
+                "query": "mutation Ask($question: String!) {\n  ask(question: $question) {\n    question\n    answer\n    grounded\n    refused\n    supportedRatio\n    stopReason\n    tokens\n    toolCalls\n    model\n    correlationId\n    durationSeconds\n    citations {\n      locator\n      quote\n      repository\n      revision\n    }\n    steps {\n      index\n      thought\n      tool\n      ok\n      durationSeconds\n    }\n  }\n}",
+                "variables": "{\n  \"question\": \"How long is an issued token valid for?\"\n}"
+              }
+            },
+            "description": "A question the corpus answers. Expect `grounded: true` and at least one citation."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const answer = pm.response.json().data.ask;",
+                  "pm.test('grounded, not refused', function () {",
+                  "  pm.expect(answer.grounded).to.be.true;",
+                  "  pm.expect(answer.refused).to.be.false;",
+                  "  pm.expect(answer.stopReason).to.eql('answered');",
+                  "});",
+                  "pm.test('every answer carries citations', function () {",
+                  "  // The product is the citation. An uncited answer is a",
+                  "  // regression even when the prose happens to be correct.",
+                  "  pm.expect(answer.citations).to.not.be.empty;",
+                  "});",
+                  "pm.test('citations are resolvable locators', function () {",
+                  "  answer.citations.forEach(function (citation) {",
+                  "    pm.expect(citation.locator).to.match(/^.+:\\d+-\\d+$/);",
+                  "  });",
+                  "});",
+                  "pm.test('every claim is supported', function () {",
+                  "  pm.expect(answer.supportedRatio).to.eql(1);",
+                  "});",
+                  "pm.test('the agent trace is recorded', function () {",
+                  "  pm.expect(answer.steps).to.not.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Ask — rate limiting",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "graphql",
+              "graphql": {
+                "query": "mutation Ask($question: String!) {\n  ask(question: $question) {\n    answer\n    grounded\n    supportedRatio\n    citations {\n      locator\n    }\n  }\n}",
+                "variables": "{\n  \"question\": \"What rate limiting algorithm is used and what is the burst size?\"\n}"
+              }
+            },
+            "description": "A two-part question, which forces the agent to gather evidence for both halves before it can answer either."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const answer = pm.response.json().data.ask;",
+                  "pm.test('grounded', () => pm.expect(answer.grounded).to.be.true);",
+                  "pm.test('cites the rate limiter', function () {",
+                  "  const cited = answer.citations.map((c) => c.locator).join(' ');",
+                  "  pm.expect(cited).to.include('src/');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Ask — refuses when unsupported",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "graphql",
+              "graphql": {
+                "query": "mutation Ask($question: String!) {\n  ask(question: $question) {\n    answer\n    grounded\n    refused\n    supportedRatio\n    stopReason\n    citations {\n      locator\n    }\n  }\n}",
+                "variables": "{\n  \"question\": \"Which Kafka topics does this service publish billing events to?\"\n}"
+              }
+            },
+            "description": "The most important request in this collection. The corpus contains no Kafka and no billing, so a system that answers this at all has hallucinated. Refusal is the pass condition."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const answer = pm.response.json().data.ask;",
+                  "pm.test('refuses rather than inventing an answer', function () {",
+                  "  pm.expect(answer.refused).to.be.true;",
+                  "  pm.expect(answer.grounded).to.be.false;",
+                  "  pm.expect(answer.supportedRatio).to.eql(0);",
+                  "});",
+                  "pm.test('does not fabricate citations', function () {",
+                  "  pm.expect(answer.citations).to.be.empty;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Ask — rejects an empty question",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "graphql",
+              "graphql": {
+                "query": "mutation Ask($question: String!) {\n  ask(question: $question) {\n    answer\n  }\n}",
+                "variables": "{\n  \"question\": \"   \"\n}"
+              }
+            },
+            "description": "Validation happens before any model call, so a malformed request costs nothing."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// This request expects errors, so it opts out of the",
+                  "// collection-level 'no GraphQL errors' assertion by asserting",
+                  "// the opposite here first.",
+                  "pm.test('returns a validation error', function () {",
+                  "  const body = pm.response.json();",
+                  "  pm.expect(body.errors).to.not.be.undefined;",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "05 · Introspection",
+      "item": [
+        {
+          "name": "Schema types",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": { "raw": "{{baseUrl}}/graphql", "host": ["{{baseUrl}}"], "path": ["graphql"] },
+            "body": {
+              "mode": "graphql",
+              "graphql": {
+                "query": "query Introspect {\n  __schema {\n    queryType {\n      fields {\n        name\n        description\n      }\n    }\n    mutationType {\n      fields {\n        name\n        description\n      }\n    }\n    subscriptionType {\n      fields {\n        name\n        description\n      }\n    }\n  }\n}",
+                "variables": "{}"
+              }
+            },
+            "description": "The schema is self-documenting; this request is how a new consumer discovers it without reading the source."
+          },
+          "response": [],
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const schema = pm.response.json().data.__schema;",
+                  "pm.test('exposes search, explainRanking and health', function () {",
+                  "  const names = schema.queryType.fields.map((f) => f.name);",
+                  "  pm.expect(names).to.include.members(['search', 'explainRanking', 'health']);",
+                  "});",
+                  "pm.test('exposes ask and reindex', function () {",
+                  "  const names = schema.mutationType.fields.map((f) => f.name);",
+                  "  pm.expect(names).to.include.members(['ask', 'reindex']);",
+                  "});",
+                  "pm.test('exposes the events subscription', function () {",
+                  "  const names = schema.subscriptionType.fields.map((f) => f.name);",
+                  "  pm.expect(names).to.include('events');",
+                  "});"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "06 · Subscription (reference)",
+      "description": "Postman's HTTP runner cannot drive a GraphQL subscription. Documented here so the operation is discoverable; use the GraphiQL IDE at /graphql, or a WebSocket client against ws://localhost:8000/graphql, to exercise it.\n\n```graphql\nsubscription Events {\n  events(types: [\"answer.completed\", \"index.completed\"]) {\n    id\n    type\n    correlationId\n    occurredAt\n    payload\n  }\n}\n```\n\nOmit `types` to receive every event. An unrecognised type is rejected outright rather than silently widened to everything — a client that typo'd its filter should learn about it immediately.",
+      "item": []
+    }
+  ]
+}

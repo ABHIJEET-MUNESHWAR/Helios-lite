@@ -1,0 +1,114 @@
+# OpenTelemetry Collector configuration.
+#
+# The collector sits between the application and every backend so the app only
+# ever speaks OTLP. Swapping Tempo for Jaeger, or adding a second exporter,
+# then becomes a change to this file rather than a redeploy of the service.
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  # Bounded queue with a timeout: without a memory limiter, a backend outage
+  # turns into unbounded buffering and the collector OOMs, taking telemetry
+  # down exactly when it is most needed.
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 512
+    spike_limit_mib: 128
+
+  batch:
+    timeout: 5s
+    send_batch_size: 512
+    send_batch_max_size: 1024
+
+  resource:
+    attributes:
+      - key: service.name
+        value: helioslite
+        action: upsert
+      - key: deployment.environment
+        from_attribute: environment
+        action: insert
+
+  # Defence in depth. The application already redacts secrets before they
+  # reach a log record, but a span attribute added later by somebody who did
+  # not read that code should not become the first leak.
+  attributes/redact:
+    actions:
+      - key: model.api_key
+        action: delete
+      - key: authorization
+        action: delete
+      - key: question
+        action: hash
+
+  # Tail sampling, so the traces that are kept are the interesting ones.
+  # Head sampling at 10% would discard nine out of ten ungrounded answers —
+  # precisely the population worth investigating.
+  tail_sampling:
+    decision_wait: 10s
+    num_traces: 50000
+    policies:
+      - name: errors-always
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      - name: ungrounded-always
+        type: boolean_attribute
+        boolean_attribute:
+          key: answer.grounded
+          value: false
+      - name: slow-always
+        type: latency
+        latency:
+          threshold_ms: 2000
+      - name: baseline-sample
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 10
+
+exporters:
+  # Metrics derived from spans, scraped by Prometheus at :8889.
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    namespace: helioslite
+    resource_to_telemetry_conversion:
+      enabled: true
+
+  debug:
+    verbosity: basic
+
+  # Enable in a real deployment; left commented so `docker compose up` does
+  # not fail on a backend that is not running locally.
+  # otlp/tempo:
+  #   endpoint: tempo:4317
+  #   tls:
+  #     insecure: true
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+service:
+  extensions: [health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, attributes/redact, tail_sampling, batch]
+      exporters: [debug]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters: [prometheus]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, attributes/redact, batch]
+      exporters: [debug]
+  telemetry:
+    logs:
+      level: info

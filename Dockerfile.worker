@@ -1,0 +1,49 @@
+# syntax=docker/dockerfile:1.7
+#
+# The background worker: scheduled re-indexing and the periodic evaluation
+# gate. Built separately from the API so the two scale independently — the
+# worker is a single replica by definition, the API is not.
+
+FROM python:3.12-slim AS builder
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+WORKDIR /build
+
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY pyproject.toml README.md ./
+COPY helioslite ./helioslite
+RUN pip install --no-cache-dir --no-deps .
+
+FROM python:3.12-slim AS runtime
+
+LABEL org.opencontainers.image.title="HeliosLite Worker" \
+      org.opencontainers.image.description="Scheduled re-indexing and offline evaluation" \
+      org.opencontainers.image.licenses="MIT"
+
+ENV PATH="/opt/venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+RUN groupadd --system --gid 10001 helios \
+ && useradd --system --uid 10001 --gid helios --no-create-home --shell /usr/sbin/nologin helios
+
+COPY --from=builder /opt/venv /opt/venv
+
+WORKDIR /app
+COPY --chown=helios:helios helioslite ./helioslite
+
+USER helios
+
+# No healthcheck: the worker exposes no port. Its liveness signal is the
+# evaluation event it publishes each cycle, which Alertmanager watches through
+# `HeliosLiteEvaluationStale`. A process-level check here would report
+# "healthy" for a worker that had silently stopped doing any work.
+ENTRYPOINT ["python", "-m", "helioslite.worker"]

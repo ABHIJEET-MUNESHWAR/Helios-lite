@@ -1,0 +1,16 @@
+apiVersion: 1
+
+providers:
+  - name: helioslite
+    orgId: 1
+    folder: HeliosLite
+    type: file
+    disableDeletion: false
+    # Dashboards are provisioned from source control, so edits made in the UI
+    # are transient by design. A dashboard that only exists in Grafana's
+    # database is one nobody can review or restore.
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

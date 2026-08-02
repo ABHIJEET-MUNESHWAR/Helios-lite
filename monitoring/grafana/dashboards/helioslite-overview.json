@@ -1,0 +1,220 @@
+{
+  "uid": "helioslite-overview",
+  "title": "HeliosLite — Answer Quality & Service Health",
+  "description": "Top row is correctness, because a fast service that cites the wrong file is worse than a slow one that cites the right file. Latency and dependencies sit below it.",
+  "tags": ["helioslite", "rag", "agent"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-6h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "interval",
+        "type": "interval",
+        "query": "1m,5m,15m,1h",
+        "current": { "text": "5m", "value": "5m" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "row",
+      "title": "Correctness",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }
+    },
+    {
+      "type": "stat",
+      "title": "Grounded answer rate",
+      "description": "The headline number. Every claim in a grounded answer is traceable to a cited file and line range.",
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 1 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 0.9 },
+              { "color": "green", "value": 0.98 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(helioslite_grounding_total{verdict=\"grounded\"}[$interval])) / clamp_min(sum(rate(helioslite_grounding_total[$interval])), 1e-9)",
+          "legendFormat": "grounded"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Evaluation gate",
+      "description": "1 when the last scheduled offline evaluation met every threshold. Zero here means the deployed build is measurably worse than its predecessor.",
+      "gridPos": { "h": 6, "w": 5, "x": 6, "y": 1 },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "FAILING", "color": "red" }, "1": { "text": "PASSING", "color": "green" } } }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "green", "value": 1 }] }
+        }
+      },
+      "targets": [{ "expr": "helioslite_evaluation_passed", "legendFormat": "gate" }]
+    },
+    {
+      "type": "timeseries",
+      "title": "Evaluation metrics over time",
+      "description": "Retrieval and citation quality tracked across scheduled runs, so a regression is visible as a slope rather than as a single failed build.",
+      "gridPos": { "h": 6, "w": 13, "x": 11, "y": 1 },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "max": 1 } },
+      "targets": [
+        { "expr": "helioslite_evaluation_metric", "legendFormat": "{{metric}}" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Question outcomes",
+      "description": "Answered / refused / ungrounded / error. Refusal is a correct outcome when evidence is absent — it is only alarming as a trend.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 7 },
+      "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "stacking": { "mode": "normal" } } } },
+      "targets": [
+        { "expr": "sum by (outcome) (rate(helioslite_queries_total[$interval]))", "legendFormat": "{{outcome}}" }
+      ]
+    },
+    {
+      "type": "heatmap",
+      "title": "Supported-claim ratio distribution",
+      "description": "Fraction of claims backed by retrieved code, per answer. A bimodal distribution means the verifier is doing its job; a smear in the middle means the threshold is badly placed.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 7 },
+      "targets": [
+        { "expr": "sum by (le) (rate(helioslite_grounded_ratio_bucket[$interval]))", "format": "heatmap", "legendFormat": "{{le}}" }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "Latency & throughput",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 15 }
+    },
+    {
+      "type": "timeseries",
+      "title": "Question latency percentiles",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum by (le) (rate(helioslite_query_seconds_bucket[$interval])))", "legendFormat": "p50" },
+        { "expr": "histogram_quantile(0.95, sum by (le) (rate(helioslite_query_seconds_bucket[$interval])))", "legendFormat": "p95" },
+        { "expr": "histogram_quantile(0.99, sum by (le) (rate(helioslite_query_seconds_bucket[$interval])))", "legendFormat": "p99" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Retrieval vs upstream latency",
+      "description": "Attribution panel. Retrieval is single-digit milliseconds on the demo corpus, so almost all latency growth is upstream model time.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        { "expr": "histogram_quantile(0.95, sum by (le) (rate(helioslite_retrieval_seconds_bucket[$interval])))", "legendFormat": "retrieval p95" },
+        { "expr": "histogram_quantile(0.95, sum by (le, dependency) (rate(helioslite_upstream_seconds_bucket[$interval])))", "legendFormat": "{{dependency}} p95" }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "Agent loop",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 24 }
+    },
+    {
+      "type": "timeseries",
+      "title": "Loop iterations (p50 / p95)",
+      "description": "A rising p95 with flat p50 means a minority of questions are thrashing — usually a retrieval quality problem, not a model problem.",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 25 },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum by (le) (rate(helioslite_agent_steps_bucket[$interval])))", "legendFormat": "p50" },
+        { "expr": "histogram_quantile(0.95, sum by (le) (rate(helioslite_agent_steps_bucket[$interval])))", "legendFormat": "p95" }
+      ]
+    },
+    {
+      "type": "piechart",
+      "title": "Stop reasons",
+      "description": "The single most diagnostic series in the system: why the loop ended.",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 25 },
+      "targets": [
+        { "expr": "sum by (reason) (increase(helioslite_agent_stops_total[$interval]))", "legendFormat": "{{reason}}" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Tool calls by outcome",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 25 },
+      "fieldConfig": { "defaults": { "unit": "reqps" } },
+      "targets": [
+        { "expr": "sum by (tool, outcome) (rate(helioslite_tool_calls_total[$interval]))", "legendFormat": "{{tool}} · {{outcome}}" }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "Resilience & cost",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 33 }
+    },
+    {
+      "type": "state-timeline",
+      "title": "Circuit breaker state",
+      "description": "0 closed · 1 half-open · 2 open.",
+      "gridPos": { "h": 6, "w": 8, "x": 0, "y": 34 },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "closed", "color": "green" }, "1": { "text": "half-open", "color": "orange" }, "2": { "text": "open", "color": "red" } } }
+          ]
+        }
+      },
+      "targets": [{ "expr": "helioslite_circuit_state", "legendFormat": "{{dependency}}" }]
+    },
+    {
+      "type": "timeseries",
+      "title": "Saturation — bulkhead queue & rate-limit tokens",
+      "gridPos": { "h": 6, "w": 8, "x": 8, "y": 34 },
+      "targets": [
+        { "expr": "helioslite_bulkhead_waiting", "legendFormat": "queued · {{dependency}}" },
+        { "expr": "helioslite_rate_limit_tokens", "legendFormat": "tokens left · {{dependency}}" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Projected spend per hour",
+      "description": "Micro-cents are counted as integers; money in floats stops reconciling.",
+      "gridPos": { "h": 6, "w": 8, "x": 16, "y": 34 },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD" } },
+      "targets": [
+        { "expr": "rate(helioslite_cost_microcents_total[$interval]) * 3600 / 1e6", "legendFormat": "USD/hour" }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "Index",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 40 }
+    },
+    {
+      "type": "timeseries",
+      "title": "Index size",
+      "gridPos": { "h": 6, "w": 12, "x": 0, "y": 41 },
+      "targets": [
+        { "expr": "helioslite_index_chunks", "legendFormat": "chunks · {{index}}" },
+        { "expr": "helioslite_index_documents", "legendFormat": "documents" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Chunks retrieved per question",
+      "description": "A collapse here is the earliest signal of a stale or empty index, and precedes a refusal-rate spike.",
+      "gridPos": { "h": 6, "w": 12, "x": 12, "y": 41 },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum by (le) (rate(helioslite_retrieved_chunks_bucket[$interval])))", "legendFormat": "p50" }
+      ]
+    }
+  ]
+}

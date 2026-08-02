@@ -1,0 +1,220 @@
+# HeliosLite alerting rules.
+#
+# The organising principle: page on the things a user experiences (wrong
+# answers, refusals, latency, unavailability), and only warn on the internal
+# causes. A breaker opening is not itself a customer problem — an unanswered
+# question is.
+#
+# Every rule carries a `runbook` annotation because an alert without a first
+# action is just a notification.
+
+groups:
+  - name: helioslite-slo
+    interval: 30s
+    rules:
+      # -------------------------------------------------------------------
+      # Recording rules. Computing these once keeps the alert expressions
+      # readable and the dashboards cheap.
+      # -------------------------------------------------------------------
+      - record: helioslite:queries:rate5m
+        expr: sum(rate(helioslite_queries_total[5m]))
+
+      - record: helioslite:ungrounded:ratio5m
+        expr: |
+          sum(rate(helioslite_grounding_total{verdict="ungrounded"}[5m]))
+            /
+          clamp_min(sum(rate(helioslite_grounding_total[5m])), 1e-9)
+
+      - record: helioslite:refusal:ratio5m
+        expr: |
+          sum(rate(helioslite_queries_total{outcome="refused"}[5m]))
+            /
+          clamp_min(sum(rate(helioslite_queries_total[5m])), 1e-9)
+
+      - record: helioslite:error:ratio5m
+        expr: |
+          sum(rate(helioslite_queries_total{outcome="error"}[5m]))
+            /
+          clamp_min(sum(rate(helioslite_queries_total[5m])), 1e-9)
+
+      - record: helioslite:query:p95
+        expr: histogram_quantile(0.95, sum by (le) (rate(helioslite_query_seconds_bucket[5m])))
+
+      - record: helioslite:query:p99
+        expr: histogram_quantile(0.99, sum by (le) (rate(helioslite_query_seconds_bucket[5m])))
+
+      # -------------------------------------------------------------------
+      # Correctness — the alerts that justify this system existing
+      # -------------------------------------------------------------------
+      - alert: HeliosLiteUngroundedAnswers
+        expr: helioslite:ungrounded:ratio5m > 0.02 and helioslite:queries:rate5m > 0.05
+        for: 10m
+        labels:
+          severity: critical
+          category: correctness
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of answers are ungrounded"
+          description: >-
+            The verifier is letting through answers whose claims are not
+            supported by retrieved code. This is the failure mode the product
+            exists to prevent, so it pages regardless of the hour.
+          runbook: >-
+            1. Query recent ungrounded answers: `SELECT question, answer,
+            supported_ratio FROM answers WHERE NOT grounded ORDER BY created_at
+            DESC LIMIT 20`. 2. If the questions cluster on one repository, its
+            index is likely stale — trigger a re-index. 3. If they cluster on
+            one model version, roll the model back. 4. As a last resort raise
+            HELIOSLITE_GROUNDING_MIN_SUPPORT so the system refuses rather than
+            answers; refusing is always safer than being confidently wrong.
+
+      - alert: HeliosLiteRefusalRateHigh
+        expr: helioslite:refusal:ratio5m > 0.25 and helioslite:queries:rate5m > 0.05
+        for: 15m
+        labels:
+          severity: warning
+          category: quality
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of questions are being refused"
+          description: >-
+            Refusal is the correct behaviour when evidence is missing, but a
+            quarter of traffic refusing means retrieval is failing, not that
+            users suddenly asked harder questions.
+          runbook: >-
+            Check `helioslite_retrieved_chunks` — a collapse there points at an
+            empty or stale index. Confirm the last successful index with
+            `helioslite_index_chunks`, and re-run the worker's indexing cycle.
+
+      - alert: HeliosLiteEvaluationGateFailing
+        expr: helioslite_evaluation_passed == 0
+        for: 5m
+        labels:
+          severity: critical
+          category: correctness
+        annotations:
+          summary: "Offline evaluation gate is failing"
+          description: >-
+            The scheduled evaluation suite dropped below its thresholds. The
+            deployed build is measurably worse than the one that shipped it.
+          runbook: >-
+            Compare `evaluation_runs` rows either side of the regression to see
+            which metric moved, then roll back the corresponding change.
+
+      - alert: HeliosLiteEvaluationStale
+        expr: time() - helioslite_evaluation_last_run_timestamp > 86400
+        for: 30m
+        labels:
+          severity: warning
+          category: freshness
+        annotations:
+          summary: "No evaluation run in over 24h"
+          description: >-
+            The worker is the only thing that publishes this timestamp, so a
+            stale value means the worker is dead — which nothing else would
+            report, since it exposes no port.
+          runbook: "Check the worker container's logs and restart it."
+
+      # -------------------------------------------------------------------
+      # Availability and latency
+      # -------------------------------------------------------------------
+      - alert: HeliosLiteServiceDown
+        expr: up{job="helioslite-api"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          category: availability
+        annotations:
+          summary: "HeliosLite API target {{ $labels.instance }} is down"
+          runbook: "Check container status and /readyz; readiness fails while the index is empty."
+
+      - alert: HeliosLiteErrorRateHigh
+        expr: helioslite:error:ratio5m > 0.05
+        for: 5m
+        labels:
+          severity: critical
+          category: availability
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of questions are erroring"
+          runbook: "Inspect structured logs filtered by `error.kind`; check upstream breaker state."
+
+      - alert: HeliosLiteLatencyHigh
+        expr: helioslite:query:p95 > 5
+        for: 10m
+        labels:
+          severity: warning
+          category: latency
+        annotations:
+          summary: "p95 question latency is {{ $value | humanizeDuration }}"
+          description: >-
+            Measured p95 on the demo corpus is ~3ms, so a five-second p95 is
+            three orders of magnitude off and almost certainly upstream model
+            latency rather than retrieval.
+          runbook: "Compare `helioslite_upstream_seconds` against `helioslite_retrieval_seconds` to attribute the time."
+
+      # -------------------------------------------------------------------
+      # Dependencies — causes, not symptoms, so these warn
+      # -------------------------------------------------------------------
+      - alert: HeliosLiteCircuitOpen
+        expr: helioslite_circuit_state > 0
+        for: 3m
+        labels:
+          severity: warning
+          category: dependency
+        annotations:
+          summary: "Circuit breaker for {{ $labels.dependency }} is open"
+          description: >-
+            Requests to this dependency are being shed. The breaker is working
+            as designed; the alert exists so nobody has to guess why answers
+            became degraded.
+          runbook: "Check the dependency's own health, then watch for the breaker to return to 0 (closed)."
+
+      - alert: HeliosLiteBulkheadSaturated
+        expr: helioslite_bulkhead_waiting > 0
+        for: 10m
+        labels:
+          severity: warning
+          category: saturation
+        annotations:
+          summary: "Requests queueing for {{ $labels.dependency }} capacity"
+          runbook: "Sustained queueing means concurrency limits are below offered load — scale out or raise the limit."
+
+      - alert: HeliosLiteRateLimitExhausted
+        expr: helioslite_rate_limit_tokens < 1
+        for: 10m
+        labels:
+          severity: warning
+          category: saturation
+        annotations:
+          summary: "Rate limit bucket for {{ $labels.dependency }} is empty"
+          runbook: "Traffic exceeds the provisioned quota; either raise the quota or shed load upstream."
+
+      # -------------------------------------------------------------------
+      # Cost — a runaway agent loop is expensive long before it is noticed
+      # -------------------------------------------------------------------
+      - alert: HeliosLiteSpendSpike
+        expr: rate(helioslite_cost_microcents_total[10m]) * 3600 > 500000
+        for: 10m
+        labels:
+          severity: warning
+          category: cost
+        annotations:
+          summary: "Projected spend exceeds $5/hour"
+          description: >-
+            Usually caused by the agent exhausting its step budget on every
+            request rather than by genuine traffic growth.
+          runbook: "Check `helioslite_agent_steps` p95 and `helioslite_agent_stops_total{reason=\"budget_exhausted\"}`."
+
+      - alert: HeliosLiteAgentThrashing
+        expr: |
+          sum(rate(helioslite_agent_stops_total{reason=~"budget_exhausted|step_limit"}[10m]))
+            /
+          clamp_min(sum(rate(helioslite_agent_stops_total[10m])), 1e-9) > 0.2
+        for: 15m
+        labels:
+          severity: warning
+          category: quality
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of agent runs hit their budget"
+          description: >-
+            The loop is not converging. Answers still return, but they cost the
+            maximum and are built on fewer verified observations.
+          runbook: "Inspect traces for repeated identical tool calls; a loop repeating a search is usually a retrieval quality problem."

@@ -1,0 +1,70 @@
+# Alertmanager routing.
+#
+# Routing philosophy: correctness alerts wake somebody, everything else waits
+# for business hours. An on-call rotation that is paged for a circuit breaker
+# recovering on its own stops reading pages within a week.
+
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: grafana-oncall-default
+  group_by: ["alertname", "category"]
+  # Ten seconds to let a burst of related alerts group into one notification,
+  # rather than sending five pages for one incident.
+  group_wait: 30s
+  group_interval: 5m
+  # Four hours between repeats: long enough not to be noise, short enough that
+  # an unacknowledged critical is not forgotten across a shift change.
+  repeat_interval: 4h
+
+  routes:
+    - matchers:
+        - category = "correctness"
+      receiver: grafana-oncall-page
+      group_wait: 10s
+      repeat_interval: 1h
+      continue: false
+
+    - matchers:
+        - severity = "critical"
+      receiver: grafana-oncall-page
+      repeat_interval: 2h
+
+    - matchers:
+        - category =~ "cost|saturation|dependency|quality|freshness"
+      receiver: grafana-oncall-default
+      repeat_interval: 12h
+
+inhibit_rules:
+  # If the service is down, every derived alert is a consequence. Sending them
+  # all buries the one line that says what actually happened.
+  - source_matchers:
+      - alertname = "HeliosLiteServiceDown"
+    target_matchers:
+      - severity =~ "warning|critical"
+    equal: ["service"]
+
+  - source_matchers:
+      - severity = "critical"
+    target_matchers:
+      - severity = "warning"
+    equal: ["alertname", "category"]
+
+receivers:
+  - name: grafana-oncall-page
+    webhook_configs:
+      # Grafana OnCall owns the escalation chain (notify, wait, escalate,
+      # fall back to the secondary). Encoding that here instead would
+      # duplicate it in a file nobody edits during an incident.
+      - url: http://grafana:3000/integrations/v1/alertmanager/helioslite-page/
+        send_resolved: true
+        max_alerts: 0
+
+  - name: grafana-oncall-default
+    webhook_configs:
+      - url: http://grafana:3000/integrations/v1/alertmanager/helioslite-default/
+        send_resolved: true
+
+templates:
+  - /etc/alertmanager/templates/*.tmpl

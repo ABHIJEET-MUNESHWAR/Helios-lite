@@ -1,0 +1,353 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  pull_request:
+    branches: [main]
+  # Nightly, so a dependency that breaks retrieval quality is caught by the
+  # evaluation gate rather than by the next person to open a PR.
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  # Pinned. Ruff enables new rules by default between minor releases, and an
+  # unpinned lint step fails CI without anyone changing a line of code.
+  RUFF_VERSION: "0.16.0"
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint & format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install ruff
+        run: pip install "ruff==${RUFF_VERSION}"
+
+      - name: Lint
+        run: ruff check --output-format=github .
+
+      - name: Format check
+        run: ruff format --check --diff .
+
+  test:
+    name: Tests (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.13 is advisory: it catches deprecations early without blocking a
+        # release on an ecosystem that has not finished migrating.
+        python-version: ["3.12", "3.13"]
+    continue-on-error: ${{ matrix.python-version == '3.13' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -e .
+
+      - name: Test with coverage
+        run: |
+          pytest \
+            --cov=helioslite \
+            --cov-report=term-missing \
+            --cov-report=xml \
+            --cov-fail-under=90 \
+            --junitxml=junit.xml
+
+      - name: Publish test summary
+        if: always() && matrix.python-version == '3.12'
+        uses: mikepenz/action-junit-report@v5
+        with:
+          report_paths: junit.xml
+          include_passed: false
+
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.python-version == '3.12'
+        with:
+          name: coverage
+          path: coverage.xml
+          retention-days: 14
+
+  evaluation:
+    name: Evaluation gate
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install
+        run: |
+          pip install -r requirements.txt
+          pip install -e .
+
+      # The gate that makes this a quality pipeline rather than a build
+      # pipeline. Unit tests prove the code does what it was written to do;
+      # only this proves the system still answers questions correctly.
+      - name: Run offline evaluation
+        run: |
+          python - <<'PY'
+          import asyncio, json, sys
+          from helioslite.adapters.synthetic import DEMO_FILES, SyntheticRepositoryReader, eval_suite
+          from helioslite.app.dto import IndexRequest
+          from helioslite.config.settings import get_settings
+          from helioslite.container import build_container
+          from helioslite.evaluation_harness import DEFAULT_THRESHOLDS, EvaluationHarness
+
+          async def main() -> int:
+              container = build_container(get_settings())
+              reader = SyntheticRepositoryReader(files_=DEMO_FILES)
+              # Index first: every metric below is zero against an empty index,
+              # which would fail the gate for the wrong reason.
+              await container.service.index(
+                  reader, IndexRequest(repository=reader.repository, revision=reader.revision)
+              )
+              report = await EvaluationHarness(service=container.service).run(
+                  eval_suite(), label="ci"
+              )
+              passed, failures = report.passed(DEFAULT_THRESHOLDS)
+
+              rows = "\n".join(
+                  f"| `{k}` | {v:.4f} | {DEFAULT_THRESHOLDS.get(k, '—')} |"
+                  for k, v in sorted(report.metrics.items())
+              )
+              with open("evaluation.md", "w") as fh:
+                  fh.write(f"## Evaluation — {'PASS' if passed else 'FAIL'}\n\n")
+                  fh.write(f"{report.size} cases\n\n")
+                  fh.write("| metric | value | threshold |\n|---|---:|---:|\n")
+                  fh.write(rows + "\n")
+                  if failures:
+                      fh.write("\n**Failures:** " + ", ".join(failures) + "\n")
+
+              print(json.dumps(report.metrics, indent=2, sort_keys=True))
+              if not passed:
+                  print(f"::error::evaluation below thresholds: {', '.join(failures)}")
+              return 0 if passed else 1
+
+          sys.exit(asyncio.run(main()))
+          PY
+
+      - name: Report to job summary
+        if: always()
+        run: cat evaluation.md >> "$GITHUB_STEP_SUMMARY" || true
+
+  benchmarks:
+    name: Benchmarks
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install
+        run: |
+          pip install -r requirements.txt
+          pip install -e .
+
+      # Informational only. Shared CI runners are far too noisy to gate a merge
+      # on absolute timings; the value here is the growth-ratio column, which
+      # would expose an accidentally quadratic change.
+      - name: Run benchmarks
+        run: python -m benchmarks.bench_retrieval | tee benchmarks.txt
+
+      - name: Report to job summary
+        if: always()
+        run: |
+          {
+            echo '### Retrieval benchmarks'
+            echo '```'
+            cat benchmarks.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  docker:
+    name: Docker build & boot
+    runs-on: ubuntu-latest
+    needs: [lint, test]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build API image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          load: true
+          tags: helioslite/api:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build worker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.worker
+          load: true
+          tags: helioslite/worker:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # A build that succeeds proves the image assembles, not that it runs.
+      # Almost every image that has ever broken production built cleanly.
+      - name: Boot and smoke test
+        run: |
+          docker run -d --name helioslite -p 8000:8000 helioslite/api:ci
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://localhost:8000/livez > /dev/null; then
+              echo "alive after ${attempt}s"
+              break
+            fi
+            if [ "$attempt" -eq 30 ]; then
+              echo "::error::service did not become live within 30s"
+              docker logs helioslite
+              exit 1
+            fi
+            sleep 1
+          done
+
+          curl -fsS http://localhost:8000/metrics | grep -q helioslite_queries_total
+
+          curl -fsS -X POST http://localhost:8000/graphql \
+            -H 'content-type: application/json' \
+            -d '{"query":"mutation{reindex{filesIndexed chunksIndexed}}"}' \
+            | tee /tmp/reindex.json
+          grep -q '"chunksIndexed": *16' /tmp/reindex.json
+
+          curl -fsS http://localhost:8000/readyz
+
+          curl -fsS -X POST http://localhost:8000/graphql \
+            -H 'content-type: application/json' \
+            -d '{"query":"mutation{ask(question:\"How long is an issued token valid for?\"){grounded refused citations{locator}}}"}' \
+            | tee /tmp/ask.json
+          grep -q '"grounded": *true' /tmp/ask.json
+
+      - name: Container logs on failure
+        if: failure()
+        run: docker logs helioslite
+
+      - name: Verify the image does not run as root
+        run: |
+          user=$(docker run --rm --entrypoint id helioslite/api:ci -u)
+          test "$user" != "0" || { echo "::error::image runs as root"; exit 1; }
+
+      - name: Clean up
+        if: always()
+        run: docker rm -f helioslite || true
+
+  api-contract:
+    name: API contract (newman)
+    runs-on: ubuntu-latest
+    needs: docker
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install
+        run: |
+          pip install -r requirements.txt
+          pip install -e .
+          npm install -g newman
+
+      - name: Start service
+        run: |
+          python -m helioslite.main &
+          echo $! > /tmp/helioslite.pid
+          for _ in $(seq 1 30); do
+            curl -fsS http://localhost:8000/livez > /dev/null && break
+            sleep 1
+          done
+
+      # The Postman collection carries real assertions, so running it here
+      # keeps the published collection honest: a schema change that breaks it
+      # fails CI instead of failing whoever imports it next.
+      - name: Run collection
+        run: newman run postman/HeliosLite.postman_collection.json --env-var baseUrl=http://localhost:8000
+
+      - name: Stop service
+        if: always()
+        run: kill "$(cat /tmp/helioslite.pid)" || true
+
+  security:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install
+        run: |
+          pip install -r requirements.txt
+          pip install pip-audit
+
+      # Advisory: a transitive CVE with no available fix should be visible
+      # without blocking every unrelated PR until upstream publishes a patch.
+      - name: Audit
+        continue-on-error: true
+        run: pip-audit --strict --desc
+
+  gate:
+    name: CI gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [lint, test, evaluation, benchmarks, docker, api-contract]
+    steps:
+      # A single required check, so branch protection does not need updating
+      # every time a job is added or renamed.
+      - name: Verify required jobs succeeded
+        run: |
+          results='${{ join(needs.*.result, ' ') }}'
+          echo "job results: $results"
+          for result in $results; do
+            if [ "$result" != "success" ]; then
+              echo "::error::a required job did not succeed"
+              exit 1
+            fi
+          done
+          echo "all required jobs succeeded"

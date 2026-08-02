@@ -1,0 +1,142 @@
+# HeliosLite — full local stack: service, worker, storage and the observability
+# pipeline. `docker compose up` should be the only command needed to see the
+# system working, including its dashboards and alerts.
+
+name: helioslite
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: helioslite/api:0.1.0
+    environment:
+      HELIOSLITE_ENVIRONMENT: local
+      HELIOSLITE_LOG_LEVEL: INFO
+      HELIOSLITE_DATABASE_URL: postgresql://helios:helios@postgres:5432/helioslite
+      HELIOSLITE_REDIS_URL: redis://redis:6379/0
+      HELIOSLITE_OTEL_ENDPOINT: http://otel-collector:4317
+      # No model provider by default: the scripted model makes the whole
+      # system demonstrable with no credentials and no spend. Set
+      # HELIOSLITE_MODEL_PROVIDER and _API_KEY to use a real one.
+      HELIOSLITE_MODEL_PROVIDER: ""
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=2).status == 200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    image: helioslite/worker:0.1.0
+    environment:
+      HELIOSLITE_ENVIRONMENT: local
+      HELIOSLITE_DATABASE_URL: postgresql://helios:helios@postgres:5432/helioslite
+      HELIOSLITE_REDIS_URL: redis://redis:6379/0
+      HELIOSLITE_OTEL_ENDPOINT: http://otel-collector:4317
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16.4-alpine
+    environment:
+      POSTGRES_USER: helios
+      POSTGRES_PASSWORD: helios
+      POSTGRES_DB: helioslite
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # Migrations run on first boot. Ordered by filename, which is why they
+      # are numbered.
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U helios -d helioslite"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ----------------------------------------------------------------------
+  # Observability
+  # ----------------------------------------------------------------------
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+      - --web.enable-lifecycle
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    depends_on:
+      - api
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.0
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+    ports:
+      - "9093:9093"
+    volumes:
+      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+
+  grafana:
+    image: grafana/grafana:11.5.1
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      # Grafana OnCall provides the escalation path for the alerts defined in
+      # monitoring/alerts.yml.
+      GF_INSTALL_PLUGINS: grafana-oncall-app
+      GF_FEATURE_TOGGLES_ENABLE: externalServiceAccounts
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      - prometheus
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.118.0
+    command: ["--config=/etc/otel/config.yaml"]
+    volumes:
+      - ./monitoring/otel-collector.yaml:/etc/otel/config.yaml:ro
+    ports:
+      - "4317:4317"   # OTLP gRPC
+      - "4318:4318"   # OTLP HTTP
+
+volumes:
+  postgres-data:
+  prometheus-data:
+  grafana-data:
